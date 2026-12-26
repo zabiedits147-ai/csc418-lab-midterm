@@ -4,3 +4,8 @@ __pycache__/
 submissions.json
 test-report.json
 results.xml
+
+node_modules/
+data/
+reports/
+test-results/

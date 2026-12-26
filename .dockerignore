@@ -1,0 +1,10 @@
+node_modules/
+.git/
+.github/
+venv/
+__pycache__/
+data/
+reports/
+test-results/
+test-report.json
+*.md

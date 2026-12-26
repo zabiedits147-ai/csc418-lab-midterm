@@ -3,7 +3,7 @@ pipeline {
 
     environment {
         IMAGE_NAME           = "csc418-portal"
-        DOCKERHUB_REPO       = "muzammilzaman147/csc418-portal"
+        DOCKERHUB_REPO       = "muzammilzaman1477/csc418-portal"
         COMPOSE_PROJECT_NAME = "csc418-lab-midterm"
     }
 
