@@ -43,7 +43,7 @@ test("test_missing_registration_number_is_rejected", async () => {
       url: "https://github.com/test/repo",
     });
 
-  expect(res.statusCode).toBe(200);
+  expect(res.statusCode).toBe(400);
 });
 
 test("test_invalid_url_is_rejected", async () => {
