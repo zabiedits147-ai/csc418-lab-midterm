@@ -1,105 +1,106 @@
-﻿pipeline {
+pipeline {
     agent { label 'fa23-bse-051-linux' }
 
     environment {
-        RECEIVER_URL = 'http://host.docker.internal:5001/report'
+        IMAGE_NAME           = "csc418-portal"
+        DOCKERHUB_REPO       = "muzammilzaman147/csc418-portal"
+        COMPOSE_PROJECT_NAME = "csc418-lab-midterm"
     }
 
     stages {
-        stage('Checkout') {
+        stage('Check Docker') {
             steps {
-                checkout scm
+                sh 'docker version'
+                sh 'docker compose version'
             }
         }
 
-        stage('Environment Check') {
+        stage('Build') {
+            steps {
+                script {
+                    env.GIT_SHA   = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+                    env.IMAGE_TAG = "${env.GIT_SHA}"
+                }
+                sh "docker build -t ${IMAGE_NAME}:${IMAGE_TAG} -t ${DOCKERHUB_REPO}:${IMAGE_TAG} ."
+            }
+        }
+
+        stage('Test with Docker') {
             steps {
                 sh '''
-                    echo "Job Name: $JOB_NAME"
-                    echo "Build Number: $BUILD_NUMBER"
-                    echo "Agent Name: $NODE_NAME"
-                    python3 --version
+                    mkdir -p reports
+                    set +e
+                    docker run --name test-docker-${BUILD_NUMBER} \
+                      -e JEST_JUNIT_OUTPUT_DIR=/tmp \
+                      -e JEST_JUNIT_OUTPUT_NAME=junit-docker.xml \
+                      ${IMAGE_NAME}:${IMAGE_TAG} \
+                      npx jest --verbose --reporters=default --reporters=jest-junit
+                    TEST_EXIT=$?
+                    set -e
+                    docker cp test-docker-${BUILD_NUMBER}:/tmp/junit-docker.xml reports/junit-docker.xml || true
+                    exit $TEST_EXIT
                 '''
             }
         }
 
-        stage('Install Dependencies') {
+        stage('Test with Compose') {
             steps {
                 sh '''
-                    python3 -m venv .venv
-                    . .venv/bin/activate
-                    pip install --upgrade pip
-                    pip install -r requirements.txt
+                    mkdir -p reports
+                    set +e
+                    IMAGE_NAME=${IMAGE_NAME} IMAGE_TAG=${IMAGE_TAG} \
+                      docker compose run --name test-compose-${BUILD_NUMBER} tests
+                    TEST_EXIT=$?
+                    set -e
+                    docker cp test-compose-${BUILD_NUMBER}:/tmp/junit-compose.xml reports/junit-compose.xml || true
+                    exit $TEST_EXIT
                 '''
             }
         }
 
-        stage('Test') {
+        stage('Push to Docker Hub') {
             steps {
-                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
                     sh '''
-                        . .venv/bin/activate
-                        pytest -v --junitxml=results.xml
+                        echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+                        docker push ${DOCKERHUB_REPO}:${IMAGE_TAG}
+                        docker logout
                     '''
                 }
             }
         }
 
-        stage('Generate Report') {
+        stage('Deploy') {
             steps {
-                sh '''
-                    . .venv/bin/activate
-                    python3 - << 'EOF'
-import json, os, xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-
-tests = []
-if os.path.exists("results.xml"):
-    root = ET.parse("results.xml").getroot()
-    for case in root.iter("testcase"):
-        prob = case.find("failure")
-        if prob is None:
-            prob = case.find("error")
-        if prob is not None:
-            tests.append({
-                "name": case.get("name"),
-                "result": "failed",
-                "failure_message": (prob.get("message") or "").strip()
-            })
-        else:
-            tests.append({"name": case.get("name"), "result": "passed"})
-
-failed = sum(1 for t in tests if t["result"] == "failed")
-passed = sum(1 for t in tests if t["result"] == "passed")
-report = {
-    "job_name": os.environ.get("JOB_NAME", ""),
-    "build_number": os.environ.get("BUILD_NUMBER", ""),
-    "agent_name": os.environ.get("NODE_NAME", ""),
-    "timestamp": datetime.now(timezone.utc).isoformat(),
-    "tests": tests,
-    "summary": {"total": len(tests), "passed": passed, "failed": failed},
-    "overall_status": "failed" if failed > 0 or len(tests) == 0 else "passed"
-}
-with open("test-report.json", "w", encoding="utf-8") as f:
-    json.dump(report, f, indent=2)
-print(json.dumps(report, indent=2))
-EOF
-                '''
+                sh "IMAGE_NAME=${IMAGE_NAME} IMAGE_TAG=${IMAGE_TAG} docker compose up -d portal"
             }
         }
 
-        stage('Archive Artifacts') {
-            steps {
-                archiveArtifacts artifacts: 'results.xml, test-report.json', allowEmptyArchive: true
-            }
-        }
-
-        stage('Send Report') {
+        stage('Health Check') {
             steps {
                 sh '''
-                    curl -f -X POST -H "Content-Type: application/json" --data @test-report.json "$RECEIVER_URL"
+                    echo "Waiting for assignment-portal to become healthy..."
+                    for i in $(seq 1 12); do
+                        STATUS=$(docker inspect --format='{{.State.Health.Status}}' assignment-portal 2>/dev/null || echo "starting")
+                        echo "Attempt $i: status=$STATUS"
+                        if [ "$STATUS" = "healthy" ]; then
+                            curl -f http://host.docker.internal:5000/ > /dev/null
+                            echo "Portal is healthy and responding to HTTP requests!"
+                            exit 0
+                        fi
+                        sleep 5
+                    done
+                    echo "ERROR: Portal failed health check!"
+                    exit 1
                 '''
             }
+        }
+    }
+
+    post {
+        always {
+            junit allowEmptyResults: true, testResults: 'reports/*.xml'
+            sh "docker rm -f test-docker-${BUILD_NUMBER} test-compose-${BUILD_NUMBER} || true"
         }
     }
 }
